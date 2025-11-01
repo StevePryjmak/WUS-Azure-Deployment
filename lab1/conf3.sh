@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# === CONFIGURATION ===
+
 RG=${RG:-rg-petclinic}
 LOC=${LOC:-francecentral}
 VNET=${VNET:-vnet-petclinic}
@@ -27,9 +27,7 @@ DB_IP_OVERRIDE=${DB_IP_OVERRIDE:-}
 BACK_IP_OVERRIDE=${BACK_IP_OVERRIDE:-}
 LOOPBACK=${LOOPBACK:-127.0.0.1}
 
-# === FUNCTIONS ===
 ensure_rg(){ az group create -l "$LOC" -n "$RG" -o none; }
-
 ensure_net(){
   az network vnet show -g "$RG" -n "$VNET" >/dev/null 2>&1 || \
   az network vnet create -g "$RG" -n "$VNET" --address-prefixes "$ADDR" \
@@ -55,28 +53,39 @@ ensure_vm(){
 }
 
 az_nsg_rule_ensure() {
-  local nsg="$1" name="$2" priority="$3" ports="$4"
+  local nsg="$1" name="$2" priority="$3" ports="$4" source="$5"
   if az network nsg rule show -g "$RG" --nsg-name "$nsg" -n "$name" >/dev/null 2>&1; then
     az network nsg rule update -g "$RG" --nsg-name "$nsg" -n "$name" \
       --priority "$priority" --access Allow --protocol Tcp --direction Inbound \
-      --source-address-prefixes Internet --destination-port-ranges $ports -o none
+      --source-address-prefixes "$source" --destination-port-ranges $ports -o none
   else
     az network nsg rule create -g "$RG" --nsg-name "$nsg" -n "$name" \
       --priority "$priority" --access Allow --protocol Tcp --direction Inbound \
-      --source-address-prefixes Internet --destination-port-ranges $ports -o none
+      --source-address-prefixes "$source" --destination-port-ranges $ports -o none
   fi
 }
 
-open_http_port() { az_nsg_rule_ensure "$1" allow-http 110 "$2"; }
-open_ssh_port() { az_nsg_rule_ensure "$1" allow-ssh 100 22; }
+open_http_port() {
+  local nsg="$1" http_port="$2"
+  if [[ "$http_port" != "none" ]]; then
+    az_nsg_rule_ensure "$nsg" allow-http 110 "$http_port" "Internet"
+  fi
+}
+
+open_ssh_port() {
+  local nsg="$1"
+  local source="$2"
+  az_nsg_rule_ensure "$nsg" allow-ssh 100 22 "$source"
+}
 
 vm_id(){   az vm show -g "$RG" -n "$1" --query id -o tsv; }
 vm_priv(){ az vm list-ip-addresses -g "$RG" -n "$1" --query "[0].virtualMachine.network.privateIpAddresses[0]" -o tsv; }
-vm_pub(){  az vm list-ip-addresses -g "$RG" -n "$1" --query "[0].virtualMachine.network.publicIpAddresses[0].ipAddress" -o tsv 2>/dev/null || echo ""; }
+vm_pub(){  
+  az vm list-ip-addresses -g "$RG" -n "$1" --query "[0].virtualMachine.network.publicIpAddresses[0].ipAddress" -o tsv 2>/dev/null || echo ""
+}
 
 run(){ az vm run-command invoke --ids "$1" --command-id RunShellScript --scripts "$2" -o none; }
 
-# === DEPLOY ===
 ensure_rg
 ensure_net
 ensure_vm "$VM_WEB" nsg-public
@@ -84,8 +93,7 @@ ensure_vm "$VM_BACK" nsg-private
 ensure_vm "$VM_DB"  nsg-private
 ensure_vm "$VM_DB_SLAVE" nsg-private
 open_http_port nsg-public "$FRONT_PORT"
-open_ssh_port nsg-public
-open_ssh_port nsg-private
+open_ssh_port nsg-public "Internet"
 
 VM_WEB_ID=$(vm_id "$VM_WEB")
 VM_BACK_ID=$(vm_id "$VM_BACK") 
@@ -96,13 +104,19 @@ DB_IP=${DB_IP_OVERRIDE:-$(vm_priv "$VM_DB")}
 BACK_IP=${BACK_IP_OVERRIDE:-$(vm_priv "$VM_BACK")}
 WEB_IP=$(vm_pub "$VM_WEB")
 
-[[ -n "$DB_IP" && -n "$BACK_IP" && -n "$WEB_IP" ]] || { 
-  echo "Error: Could not resolve all IPs"
+if [[ -z "$WEB_IP" ]]; then
+  echo "Error: No public IP found for VM_WEB ($VM_WEB)"
+  exit 1
+fi
+
+[[ -n "$DB_IP" && -n "$DB_IP_SLAVE" && -n "$BACK_IP" ]] || { 
+  echo "Error: Could not get private IPs for all VMs"
   exit 1
 }
 
-# === MySQL MASTER ===
-echo "creating db master configuration"
+
+# MASTER: MySQL on VM_DB
+echo "Configuring MySQL MASTER"
 run "$VM_DB_ID" "
 set -eux
 [ \$(id -u) -eq 0 ] || exec sudo bash \"\$0\" \"\$@\"  
@@ -110,17 +124,16 @@ set -eux
 apt-get update -y
 DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-server
 
-cat >/etc/mysql/mysql.conf.d/mysqld.cnf <<CONF
+cat >/etc/mysql/mysql.conf.d/mysqld.cnf <<'CONF'
 [mysqld]
 bind-address = 0.0.0.0
 server-id = 1
 log_bin = /var/log/mysql/mysql-bin.log
-binlog_do_db = $DB_NAME
+binlog_do_db = petclinic
 CONF
 
 systemctl enable mysql
 systemctl restart mysql
-sleep 5
 
 mysql -uroot -e \"
 CREATE DATABASE IF NOT EXISTS $DB_NAME CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
@@ -131,11 +144,11 @@ GRANT REPLICATION SLAVE ON *.* TO 'repl'@'%';
 FLUSH PRIVILEGES;
 \"
 
-mysql -uroot -e 'SHOW MASTER STATUS\G'
+mysql -uroot -e 'SHOW MASTER STATUS;'
 "
 
-# === MySQL SLAVE ===
-echo "creating db slave configuration"
+# SLAVE: MySQL on VM_DB_SLAVE
+echo "creating DB slave configuration"
 run "$VM_DB_SLAVE_ID" "
 set -eux
 [ \$(id -u) -eq 0 ] || exec sudo bash \"\$0\" \"\$@\"  
@@ -143,7 +156,7 @@ set -eux
 apt-get update -y
 DEBIAN_FRONTEND=noninteractive apt-get install -y mysql-server
 
-cat >/etc/mysql/mysql.conf.d/mysqld.cnf <<CONF
+cat >/etc/mysql/mysql.conf.d/mysqld.cnf <<'CONF'
 [mysqld]
 bind-address = 0.0.0.0
 server-id = 2
@@ -153,11 +166,7 @@ CONF
 
 systemctl enable mysql
 systemctl restart mysql
-sleep 5
-
-LOG_INFO=\$(mysql -h $DB_IP -uroot -e 'SHOW MASTER STATUS\G')
-LOG_FILE=\$(echo \"\$LOG_INFO\" | grep File | awk '{print \$2}')
-LOG_POS=\$(echo \"\$LOG_INFO\" | grep Position | awk '{print \$2}')
+sleep 10
 
 mysql -uroot -e \"
 STOP SLAVE;
@@ -165,14 +174,14 @@ CHANGE MASTER TO
   MASTER_HOST='$DB_IP',
   MASTER_USER='repl',
   MASTER_PASSWORD='replpass',
-  MASTER_LOG_FILE='\$LOG_FILE',
-  MASTER_LOG_POS=\$LOG_POS;
+  MASTER_LOG_FILE='mysql-bin.000001',
+  MASTER_LOG_POS=4;
 START SLAVE;
 SHOW SLAVE STATUS\\G;
 \"
 "
 
-# === Backend (Spring REST) ===
+# Backend (REST) on VM_BACK
 echo "creating backend configuration"
 run "$VM_BACK_ID" "
 set -eux
@@ -234,7 +243,7 @@ sleep 6
 curl -fsS --max-time 5 http://$LOOPBACK:$BACK_PORT/actuator/health || true
 "
 
-# === Frontend (Angular + Proxy) ===
+#Frontend + proxy on VM_WEB
 echo "creating frontend configuration"
 run "$VM_WEB_ID" "
 set -eux
@@ -273,7 +282,7 @@ const app = express();
 const BACK = process.env.BACK_IP;
 const PORT = Number(process.env.FRONT_PORT || 80);
 const BACKEND_PORT = Number(process.env.BACKEND_PORT || 8080);
-if (!BACK) { console.error('BACK_IP env missing'); process.exit(1); }
+if (!BACK) { console.error('BACK_IP env is missing'); process.exit(1); }
 app.use(express.static('/var/www/petclinic'));
 app.use('/petclinic/api', createProxyMiddleware({
   target: 'http://' + BACK + ':' + BACKEND_PORT,
@@ -311,9 +320,8 @@ UNIT
 systemctl daemon-reload
 systemctl enable --now petclinic-web
 sleep 3
-curl -fsS --max-time 5 \"http://$LOOPBACK:${FRONT_PORT}/healthz\" || true
+curl -fsS --max-time 5 "http://$LOOPBACK:${FRONT_PORT}/healthz" || true
 "
-
 
 if [ "$FRONT_PORT" = "80" ]; then
   echo "Open: http://$WEB_IP/"
