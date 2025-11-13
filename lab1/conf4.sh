@@ -178,8 +178,46 @@ echo "Private IP of backend read: $BACKEND_READ_IP"
 
 
 
+#scp -i ~/.ssh/petclinic_key ~/.ssh/petclinic_key azureuser@$NGINX_PUBLIC_IP:~/.ssh/
 
 
+
+#ssh -i ~/.ssh/petclinic_key azureuser@$NGINX_PUBLIC_IP # TODO: replace <NGINX_PUBLIC_IP> with actual IP
+
+
+az_run_cmd_on_vm(){
+  local vm_name=${1:?vm required}
+  shift
+  local script=${*:-}
+  az vm run-command invoke -g "$RG" -n "$vm_name" --command-id RunShellScript --scripts "$script" -o none
+}
+
+
+ensure_packages_on_vm(){
+  local vm_name=${1:?vm required}
+  shift
+  local pkgs="$*"
+  if [ -z "$pkgs" ]; then
+    echo "No packages specified"; return 1
+  fi
+  az_run_cmd_on_vm "$vm_name" "set -euo pipefail; apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y $pkgs"
+}
+
+run_script_file_on_vm(){
+  local vm_name=${1:?vm required}
+  local file=${2:?script file required}
+  if [ ! -f "$file" ]; then
+    echo "File not found: $file" >&2
+    return 1
+  fi
+  az_run_cmd_on_vm "$vm_name" "$(cat "$file")"
+}
+
+echo "Installing packages on VMs..."
+ensure_packages_on_vm "$VM_NGINX" nginx git curl nodejs npm
+ensure_packages_on_vm "$VM_BACKEND_WRITE" openjdk-17-jdk maven mysql-server git
+ensure_packages_on_vm "$VM_BACKEND_READ" openjdk-17-jdk maven mysql-server git
+az_run_cmd_on_vm "$VM_NGINX" "sudo systemctl enable nginx"
 
 
 
@@ -187,63 +225,6 @@ echo "Private IP of backend read: $BACKEND_READ_IP"
 # Still manual steps below
 ######################################################
 
-# copy your SSH private key to nginx VM
-scp -i ~/.ssh/petclinic_key ~/.ssh/petclinic_key azureuser@$(az vm show -d -g $RG -n $VM_NGINX --query publicIps -o tsv):~/.ssh/
-
-
-
-ssh -i ~/.ssh/petclinic_key azureuser@4.211.152.153 # TODO: replace <NGINX_PUBLIC_IP> with actual IP
-
-######################################################
-# ON NGINX VM
-######################################################
-
-# TODO: refactor it to work in one script
-chmod 600 ~/.ssh/petclinic_key
-sudo apt update
-sudo apt install -y nginx git curl nodejs npm
-sudo systemctl enable nginx
-
-
-# for testing
-# node -v
-# npm -v
-# nginx -v
-
-ssh -i ~/.ssh/petclinic_key azureuser@10.0.1.4 
-
-######################################################
-# ON BACKEND_WRITE VM
-######################################################
-
-sudo apt update
-sudo apt install -y openjdk-17-jdk maven mysql-server git
-
-# for testing
-# java -version
-# mvn -v
-# mysql --version
-
-
-exit
-
-######################################################
-# ON NGINX VM
-######################################################
-
-ssh -i ~/.ssh/petclinic_key azureuser@10.0.1.5
-
-######################################################
-# ON BACKEND_READ VM
-######################################################
-sudo apt update
-sudo apt install -y openjdk-17-jdk maven mysql-server git
-
-# for testing
-# java -version
-# mvn -v
-
-exit
 
 ######################################################
 # ON NGINX VM
