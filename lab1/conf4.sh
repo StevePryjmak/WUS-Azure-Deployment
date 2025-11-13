@@ -447,6 +447,7 @@ nohup java -jar target/*.jar \
 # Angular build & deploy script
 # -------------------------------
 
+az_run_cmd_on_vm "$VM_NGINX" "git clone https://github.com/spring-petclinic/spring-petclinic-angular.git /home/azureuser/spring-petclinic-angular || true"
 az_run_cmd_on_vm "$VM_NGINX" 'bash -s' <<'EOF'
 set -euo pipefail
 TARGET_DIR=/home/azureuser/spring-petclinic-angular
