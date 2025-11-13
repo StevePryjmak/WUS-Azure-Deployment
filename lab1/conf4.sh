@@ -24,6 +24,8 @@ MYSQL_PORT_MASTER=3306
 MYSQL_PORT_SLAVE=3307   
 
 
+run(){ az vm run-command invoke --ids "$1" --command-id RunShellScript --scripts "$2" -o none; }
+vm_id(){   az vm show -g "$RG" -n "$1" --query id -o tsv; }
 ensure_rg(){ az group create -n "$RG" -l "$LOC"  -o none; }
 ensure_rg
 
@@ -176,9 +178,11 @@ echo "Public IP of nginx: $NGINX_PUBLIC_IP"
 echo "Private IP of backend write: $BACKEND_WRITE_IP"
 echo "Private IP of backend read: $BACKEND_READ_IP"
 
+ssh-keygen -R "$NGINX_PUBLIC_IP" || true
+VM_NGINX_ID=$(vm_id "$VM_NGINX"); VM_BACKEND_WRITE_ID=$(vm_id "$VM_BACKEND_WRITE"); VM_BACKEND_READ_ID=$(vm_id "$VM_BACKEND_READ")
 
-
-#scp -i ~/.ssh/petclinic_key ~/.ssh/petclinic_key azureuser@$NGINX_PUBLIC_IP:~/.ssh/
+#
+scp -i ~/.ssh/petclinic_key ~/.ssh/petclinic_key azureuser@$NGINX_PUBLIC_IP:~/.ssh/
 
 
 
@@ -193,51 +197,19 @@ az_run_cmd_on_vm(){
 }
 
 
-ensure_packages_on_vm(){
-  local vm_name=${1:?vm required}
-  shift
-  local pkgs="$*"
-  if [ -z "$pkgs" ]; then
-    echo "No packages specified"; return 1
-  fi
-  az_run_cmd_on_vm "$vm_name" "set -euo pipefail; apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y $pkgs"
-}
-
-run_script_file_on_vm(){
-  local vm_name=${1:?vm required}
-  local file=${2:?script file required}
-  if [ ! -f "$file" ]; then
-    echo "File not found: $file" >&2
-    return 1
-  fi
-  az_run_cmd_on_vm "$vm_name" "$(cat "$file")"
-}
-
 echo "Installing packages on VMs..."
-ensure_packages_on_vm "$VM_NGINX" nginx git curl nodejs npm
-ensure_packages_on_vm "$VM_BACKEND_WRITE" openjdk-17-jdk maven mysql-server git
-ensure_packages_on_vm "$VM_BACKEND_READ" openjdk-17-jdk maven mysql-server git
+az_run_cmd_on_vm "$VM_NGINX" "sudo apt update && sudo apt install -y curl git nodejs npm nginx"
+az_run_cmd_on_vm "$VM_BACKEND_WRITE" "sudo apt update && sudo apt install -y openjdk-17-jdk maven mysql-server git"
+az_run_cmd_on_vm "$VM_BACKEND_READ" "sudo apt update && sudo apt install -y openjdk-17-jdk maven mysql-server git"
 az_run_cmd_on_vm "$VM_NGINX" "sudo systemctl enable nginx"
 
 
 
 ######################################################
-# Still manual steps below
-######################################################
-
-
-######################################################
-# ON NGINX VM
-######################################################
-
-ssh -i ~/.ssh/petclinic_key azureuser@10.0.1.4
-
-######################################################
 # ON BACKEND_WRITE VM
 ######################################################
 
-sudo nano /etc/mysql/mysql.conf.d/mysqld.cnf
-"
+az_run_cmd_on_vm "$VM_BACKEND_WRITE" "sudo tee /etc/mysql/mysql.conf.d/mysqld.cnf > /dev/null <<'EOF'
 [mysqld]
 # ------------------------------
 # BASIC SETTINGS
@@ -265,25 +237,19 @@ max_binlog_size = 100M
 # OTHER
 # ------------------------------
 log_error = /var/log/mysql/error.log
+EOF
 "
 
-sudo systemctl restart mysql
-sudo systemctl status mysql
+az_run_cmd_on_vm "$VM_BACKEND_WRITE" "sudo systemctl restart mysql"
+az_run_cmd_on_vm "$VM_BACKEND_WRITE" "sudo systemctl status mysql"
 
-exit
 
-######################################################
-# ON NGINX VM
-######################################################
-
-ssh -i ~/.ssh/petclinic_key azureuser@10.0.1.5
 
 ######################################################
 # ON BACKEND_READ VM
 ######################################################
 
-sudo nano /etc/mysql/mysql.conf.d/mysqld.cnf
-"
+az_run_cmd_on_vm "$VM_BACKEND_READ" "sudo tee /etc/mysql/mysql.conf.d/mysqld.cnf > /dev/null <<'EOF'
 [mysqld]
 # ------------------------------
 # BASIC SETTINGS
@@ -312,191 +278,251 @@ binlog_format = ROW
 # OTHER
 # ------------------------------
 log_error = /var/log/mysql/error.log
+EOF
 "
 
-sudo systemctl restart mysql
-sudo systemctl status mysql
+az_run_cmd_on_vm "$VM_BACKEND_READ" "sudo systemctl restart mysql"
+az_run_cmd_on_vm "$VM_BACKEND_READ" "sudo systemctl status mysql"
 
-
-exit
-
-######################################################
-# ON NGINX VM
-######################################################
-ssh -i ~/.ssh/petclinic_key azureuser@10.0.1.4
 
 ######################################################
 # ON BACKEND_WRITE VM
 ######################################################
 
-sudo mysql -u root
-"
+# create a temp script with the remote steps, run it and capture the master log file/pos
+tmpfile=$(mktemp)
+cat > "$tmpfile" <<'REMOTE'
+#!/bin/bash
+set -euo pipefail
+
+cat > /tmp/master.sql <<'SQL'
 DROP USER IF EXISTS 'replica'@'%';
 CREATE USER 'replica'@'%' IDENTIFIED WITH mysql_native_password BY 'replica_pass';
 GRANT REPLICATION SLAVE ON *.* TO 'replica'@'%';
 FLUSH PRIVILEGES;
-
--- Make sure your petclinic database exists (create it if not)
 CREATE DATABASE IF NOT EXISTS petclinic;
+SQL
 
--- Check current binary log position (note both File and Position values)
-SHOW MASTER STATUS;
+# suppress any output from applying the SQL file
+mysql -u root < /tmp/master.sql >/dev/null 2>&1
 
-"
-exit
+# print master status as one line: file<tab>pos
+mysql -u root -N -e 'SHOW MASTER STATUS' | awk '{print $1 "\t" $2}'
+REMOTE
 
-######################################################
-# ON NGINX VM
-######################################################
-ssh -i ~/.ssh/petclinic_key azureuser@10.0.1.4
+# invoke the script on the VM and capture the raw output
+master_status_raw=$(az vm run-command invoke -g "$RG" -n "$VM_BACKEND_WRITE" --command-id RunShellScript --scripts "@$tmpfile" --query "value[0].message" -o tsv)
+rm -f "$tmpfile"
+
+# normalize line endings
+master_status_raw=$(printf '%s\n' "$master_status_raw" | tr -d '\r')
+
+# Try to extract the mysql-bin line (file and position)
+# 1) line that contains "mysql-bin." (most reliable)
+master_line=$(printf '%s\n' "$master_status_raw" | awk '/mysql-bin\.[0-9]+/ {print; exit}')
+
+# 2) fallback: first line with two fields and second is numeric
+if [ -z "$master_line" ]; then
+    master_line=$(printf '%s\n' "$master_status_raw" | awk 'NF>=2 && $2 ~ /^[0-9]+$/ {print; exit}')
+fi
+
+# 3) last non-empty line as last resort
+if [ -z "$master_line" ]; then
+    master_line=$(printf '%s\n' "$master_status_raw" | awk 'NF{line=$0} END{print line}')
+fi
+
+# final check
+if [ -z "$master_line" ]; then
+    echo "Failed to obtain master status from VM output:" >&2
+    printf '%s\n' "$master_status_raw" >&2
+    exit 1
+fi
+
+# split into file and pos (tab or spaces)
+MASTER_LOG_FILE=$(awk '{print $1}' <<< "$master_line")
+MASTER_LOG_POS=$(awk '{print $2}' <<< "$master_line")
+
+# validate
+if ! printf '%s' "$MASTER_LOG_POS" | grep -Eq '^[0-9]+$'; then
+    echo "Parsed MASTER_LOG_POS is not numeric: '$MASTER_LOG_POS'" >&2
+    echo "Raw output was:" >&2
+    printf '%s\n' "$master_status_raw" >&2
+    exit 1
+fi
+
+export MASTER_LOG_FILE MASTER_LOG_POS
+
+echo "Captured MASTER_LOG_FILE=$MASTER_LOG_FILE"
+echo "Captured MASTER_LOG_POS=$MASTER_LOG_POS"
+
+
 ######################################################
 # ON BACKEND_READ VM
 ######################################################
 
-sudo mysql -u root
-"
+# Configure slave on BACKEND_READ using the captured MASTER_LOG_FILE/MASTER_LOG_POS
+az_run_cmd_on_vm "$VM_BACKEND_READ" "sudo tee /tmp/slave.sql > /dev/null <<'EOF'
 STOP SLAVE;
-
 CHANGE REPLICATION SOURCE TO
-  SOURCE_HOST='10.0.1.4',
-  SOURCE_PORT=3306,
-  SOURCE_USER='replica',
-  SOURCE_PASSWORD='replica_pass',
-  SOURCE_LOG_FILE='mysql-bin.000001',
-  SOURCE_LOG_POS=1240;
-
+    SOURCE_HOST='$BACKEND_WRITE_IP',
+    SOURCE_PORT=3306,
+    SOURCE_USER='replica',
+    SOURCE_PASSWORD='replica_pass',
+    SOURCE_LOG_FILE='$MASTER_LOG_FILE',
+    SOURCE_LOG_POS=$MASTER_LOG_POS;
 START SLAVE;
-
 SHOW SLAVE STATUS\G
-
+EOF
+sudo mysql -u root < /tmp/slave.sql
+sudo rm -f /tmp/slave.sql
 "
 
-exit
-######################################################
-# ON NGINX VM
-######################################################
-ssh -i ~/.ssh/petclinic_key azureuser@10.0.1.4
+
+
 ######################################################
 # ON BACKEND_WRITE VM
 ######################################################
 
-sudo mysql -u root
-"
--- Create the Petclinic database if not already created
+az_run_cmd_on_vm "$VM_BACKEND_WRITE" "sudo tee /tmp/init_petclinic.sql > /dev/null <<'EOF'
 CREATE DATABASE IF NOT EXISTS petclinic;
-
--- Create application user for Spring Petclinic
-CREATE USER 'petclinic_user'@'%' IDENTIFIED WITH mysql_native_password BY 'petclinic_pwd';
-
--- Give all privileges on petclinic DB
+CREATE USER IF NOT EXISTS 'petclinic_user'@'%' IDENTIFIED WITH mysql_native_password BY 'petclinic_pwd';
 GRANT ALL PRIVILEGES ON petclinic.* TO 'petclinic_user'@'%';
-
 FLUSH PRIVILEGES;
-EXIT;
-
+EOF
+sudo mysql -u root < /tmp/init_petclinic.sql
+sudo rm -f /tmp/init_petclinic.sql
 "
 
-git clone https://github.com/spring-petclinic/spring-petclinic-rest.git
-cd spring-petclinic-rest
+# Deploy backend on BACKEND_WRITE (master, port 8080, MySQL on 3306)
+az_run_cmd_on_vm "$VM_BACKEND_WRITE" "bash -lc 'set -euo pipefail
+if [ -d spring-petclinic-rest ]; then
+    cd spring-petclinic-rest && git pull
+else
+    git clone https://github.com/spring-petclinic/spring-petclinic-rest.git
+    cd spring-petclinic-rest
+fi
 ./mvnw package -DskipTests
-java -jar target/*.jar \
-  --spring.profiles.active=mysql,spring-data-jpa \
-  --server.port=8080 \
-  --spring.datasource.url=jdbc:mysql://localhost:3306/petclinic \
-  --spring.datasource.username=petclinic_user \
-  --spring.datasource.password=petclinic_pwd \
-  --spring.datasource.driver-class-name=com.mysql.cj.jdbc.Driver &
+nohup java -jar target/*.jar \
+    --spring.profiles.active=mysql,spring-data-jpa \
+    --server.port=8080 \
+    --spring.datasource.url=jdbc:mysql://localhost:3306/petclinic \
+    --spring.datasource.username=petclinic_user \
+    --spring.datasource.password=petclinic_pwd \
+    --spring.datasource.driver-class-name=com.mysql.cj.jdbc.Driver \
+    >/dev/null 2>&1 &'"
 
+# ps aux | grep java
 
-
-######################################################
-# ON BACKEND_READ VM
-######################################################
-# sudo mysql -u root
-# "CREATE DATABASE petclinic;"
-
-
-git clone https://github.com/spring-petclinic/spring-petclinic-rest.git
-cd spring-petclinic-rest
+# Deploy backend on BACKEND_READ (slave, port 8081, MySQL on 3307)
+az_run_cmd_on_vm "$VM_BACKEND_READ" "bash -lc 'set -euo pipefail
+if [ -d spring-petclinic-rest ]; then
+    cd spring-petclinic-rest && git pull
+else
+    git clone https://github.com/spring-petclinic/spring-petclinic-rest.git
+    cd spring-petclinic-rest
+fi
 ./mvnw package -DskipTests
-
-java -jar target/*.jar \
-  --server.port=8081 \
-  --spring.datasource.url=jdbc:mysql://localhost:3307/petclinic \
-  --spring.datasource.username=petclinic_user \
-  --spring.datasource.password=petclinic_pwd \
-  --spring.datasource.driver-class-name=com.mysql.cj.jdbc.Driver \
-  --spring.sql.init.mode=never \
-  --spring.profiles.active=mysql,spring-data-jpa &
-
-
+nohup java -jar target/*.jar \
+    --spring.profiles.active=mysql,spring-data-jpa \
+    --server.port=8081 \
+    --spring.datasource.url=jdbc:mysql://localhost:3307/petclinic \
+    --spring.datasource.username=petclinic_user \
+    --spring.datasource.password=petclinic_pwd \
+    --spring.datasource.driver-class-name=com.mysql.cj.jdbc.Driver \
+    --spring.sql.init.mode=never \
+    --spring.profiles.active=mysql,spring-data-jpa \
+    >/dev/null 2>&1 &'"
 
 
 #Testing
 curl http://10.0.1.4:8080/petclinic/api/vets
-
 curl http://10.0.1.5:8081/petclinic/api/vets
 
 
+######################################################
+# Still need to be fixed below
+######################################################
 
 ######################################################
 # ON NGINX VM
 ######################################################
 
 # Angular
-
+az_run_cmd_on_vm "$VM_NGINX" "sudo git clone https://github.com/spring-petclinic/spring-petclinic-angular.git"
 # Clone repository
-git clone https://github.com/spring-petclinic/spring-petclinic-angular.git
-cd spring-petclinic-angular
+# clone/update repo (run first)
+az_run_cmd_on_vm "$VM_NGINX" "set -euo pipefail
+TARGET_DIR=/home/azureuser/spring-petclinic-angular
+LOG=/tmp/petclinic_clone.log
 
+# log everything
+exec > >(tee -a \"\$LOG\") 2>&1
+set -x
 
+mkdir -p /home/azureuser
 
+if [ -d \"\$TARGET_DIR\" ]; then
+    echo \"TARGET exists, pulling\"
+    cd \"\$TARGET_DIR\"
+    git pull || { echo 'git pull failed' >&2; exit 1; }
+else
+    echo \"Cloning into \$TARGET_DIR\"
+    cd /home/azureuser
+    git clone https://github.com/spring-petclinic/spring-petclinic-angular.git || { echo 'git clone failed' >&2; exit 1; }
+fi
+
+sudo chown -R azureuser:azureuser \"\$TARGET_DIR\"
+ls -la /home/azureuser
+echo \"Wrote log to \$LOG\"
+"
+
+# remaining frontend steps (run after repo is present)
+az_run_cmd_on_vm "$VM_NGINX" "set -euo pipefail
+# Ensure Node 20 is installed
 sudo apt update
-sudo apt remove -y nodejs libnode-dev
-sudo apt autoremove -y
-
+sudo apt remove -y nodejs libnode-dev || true
+sudo apt autoremove -y || true
 curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
-sudo apt-get install -y nodejs
+sudo apt-get install -y nodejs build-essential
 
-
-
-nano src/environments/environment.prod.ts
-
-"
+# Write production environment file
+mkdir -p src/environments
+cat > src/environments/environment.prod.ts <<'ENV'
 export const environment = {
-  production: true,
-  REST_API_URL: '/petclinic/api/'   
+    production: true,
+    REST_API_URL: '/petclinic/api/'
 };
-"
-# Install dependencies
+ENV
+
+# Install deps and build production assets
 npm install --legacy-peer-deps
-
-
-
 npm run build -- --configuration production
 
+# Deploy to nginx webroot
 sudo mkdir -p /var/www/petclinic
 sudo rm -rf /var/www/petclinic/*
 sudo cp -r dist/* /var/www/petclinic/
 sudo chown -R www-data:www-data /var/www/petclinic
 sudo chmod -R 755 /var/www/petclinic
+"
+
+
+
 
 
 
 
 # Configure NGINX
-sudo nano /etc/nginx/sites-available/petclinic.conf
-"
+az_run_cmd_on_vm "$VM_NGINX" "sudo tee /etc/nginx/sites-available/petclinic.conf > /dev/null <<'EOF'
 upstream backend_write {
-    server 10.0.1.4:8080;  # backend write + master DB
+    server ${BACKEND_WRITE_IP}:8080;  # backend write + master DB
 }
 
 upstream backend_read {
-    server 10.0.1.5:8081;  # backend read + slave DB
+    server ${BACKEND_READ_IP}:8081;  # backend read + slave DB
 }
 
-# Map HTTP method to upstream
-map $request_method $backend {
+map \$request_method \$backend {
     default         http://backend_write;
     GET             http://backend_read;
 }
@@ -510,11 +536,11 @@ server {
 
     # API proxy
     location /petclinic/api/ {
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
 
-        proxy_pass $backend$request_uri;
+        proxy_pass \$backend\$request_uri;
 
         proxy_connect_timeout 60s;
         proxy_send_timeout 60s;
@@ -523,21 +549,13 @@ server {
 
     # Angular frontend fallback
     location /petclinic/ {
-        try_files $uri $uri/ /index.html;
+        try_files \$uri \$uri/ /index.html;
     }
 }
-
-
-
-"
+EOF
 sudo rm -f /etc/nginx/sites-enabled/default
-sudo ls -l /etc/nginx/sites-enabled/
-sudo ln -s /etc/nginx/sites-available/petclinic.conf /etc/nginx/sites-enabled/
+sudo ln -sf /etc/nginx/sites-available/petclinic.conf /etc/nginx/sites-enabled/petclinic.conf
 sudo nginx -t
 sudo systemctl restart nginx
-sudo systemctl reload nginx
 sudo ls -l /var/www/petclinic
-
-
-
-
+"
