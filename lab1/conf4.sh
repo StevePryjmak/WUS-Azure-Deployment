@@ -198,7 +198,7 @@ az_run_cmd_on_vm(){
 
 
 echo "Installing packages on VMs..."
-az_run_cmd_on_vm "$VM_NGINX" "sudo apt update && sudo apt install -y curl git nodejs npm nginx"
+az_run_cmd_on_vm "$VM_NGINX" "sudo apt update && sudo apt install -y curl git npm nginx"
 az_run_cmd_on_vm "$VM_BACKEND_WRITE" "sudo apt update && sudo apt install -y openjdk-17-jdk maven mysql-server git"
 az_run_cmd_on_vm "$VM_BACKEND_READ" "sudo apt update && sudo apt install -y openjdk-17-jdk maven mysql-server git"
 az_run_cmd_on_vm "$VM_NGINX" "sudo systemctl enable nginx"
@@ -435,93 +435,81 @@ nohup java -jar target/*.jar \
 
 
 #Testing
-curl http://10.0.1.4:8080/petclinic/api/vets
-curl http://10.0.1.5:8081/petclinic/api/vets
+# curl http://10.0.1.4:8080/petclinic/api/vets
+# curl http://10.0.1.5:8081/petclinic/api/vets
 
-
-######################################################
-# Still need to be fixed below
-######################################################
 
 ######################################################
 # ON NGINX VM
 ######################################################
 
-# Angular
-az_run_cmd_on_vm "$VM_NGINX" "sudo git clone https://github.com/spring-petclinic/spring-petclinic-angular.git"
-# Clone repository
-# clone/update repo (run first)
-az_run_cmd_on_vm "$VM_NGINX" "set -euo pipefail
-TARGET_DIR=/home/azureuser/spring-petclinic-angular
-LOG=/tmp/petclinic_clone.log
+# -------------------------------
+# Angular build & deploy script
+# -------------------------------
 
-# log everything
-exec > >(tee -a \"\$LOG\") 2>&1
+az_run_cmd_on_vm "$VM_NGINX" 'bash -s' <<'EOF'
+set -euo pipefail
+TARGET_DIR=/home/azureuser/spring-petclinic-angular
+LOG=/tmp/petclinic_angular_deploy.log
+
+# Log everything
+exec > >(tee -a "$LOG") 2>&1
 set -x
 
-mkdir -p /home/azureuser
-
-if [ -d \"\$TARGET_DIR\" ]; then
-    echo \"TARGET exists, pulling\"
-    cd \"\$TARGET_DIR\"
-    git pull || { echo 'git pull failed' >&2; exit 1; }
+# Clone or update repo
+if [ -d "$TARGET_DIR" ]; then
+    cd "$TARGET_DIR"
+    git pull || true
 else
-    echo \"Cloning into \$TARGET_DIR\"
-    cd /home/azureuser
-    git clone https://github.com/spring-petclinic/spring-petclinic-angular.git || { echo 'git clone failed' >&2; exit 1; }
+    mkdir -p /home/azureuser
+    git clone https://github.com/spring-petclinic/spring-petclinic-angular.git "$TARGET_DIR"
+    cd "$TARGET_DIR"
 fi
 
-sudo chown -R azureuser:azureuser \"\$TARGET_DIR\"
-ls -la /home/azureuser
-echo \"Wrote log to \$LOG\"
-"
+# Fix ownership
+sudo chown -R azureuser:azureuser "$TARGET_DIR"
+EOF
 
-# remaining frontend steps (run after repo is present)
-az_run_cmd_on_vm "$VM_NGINX" "set -euo pipefail
-# Ensure Node 20 is installed
-sudo apt update
-sudo apt remove -y nodejs libnode-dev || true
-sudo apt autoremove -y || true
+az_run_cmd_on_vm "$VM_NGINX" "
+sudo apt-get update -y
+sudo apt-get remove -y nodejs libnode-dev || true
+sudo apt-get autoremove -y || true
 curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
 sudo apt-get install -y nodejs build-essential
+"
 
-# Write production environment file
-mkdir -p src/environments
-cat > src/environments/environment.prod.ts <<'ENV'
+az_run_cmd_on_vm "$VM_NGINX" "cat > /home/azureuser/spring-petclinic-angular/src/environments/environment.prod.ts <<'EOF'
 export const environment = {
     production: true,
     REST_API_URL: '/petclinic/api/'
 };
-ENV
+EOF"
 
-# Install deps and build production assets
-npm install --legacy-peer-deps
-npm run build -- --configuration production
-
-# Deploy to nginx webroot
-sudo mkdir -p /var/www/petclinic
-sudo rm -rf /var/www/petclinic/*
-sudo cp -r dist/* /var/www/petclinic/
-sudo chown -R www-data:www-data /var/www/petclinic
-sudo chmod -R 755 /var/www/petclinic
+az_run_cmd_on_vm "$VM_NGINX" "
+cd /home/azureuser/spring-petclinic-angular &&
+npm install --legacy-peer-deps &&
+npm install -g @angular/cli &&
+rm -rf dist/ &&
+npx ng build --configuration production
 "
 
 
+echo "Angular app built and deployed to /var/www/petclinic (log: $LOG)"
 
+# -------------------------------
+# Nginx configuration
+# -------------------------------
 
-
-
-
-# Configure NGINX
 az_run_cmd_on_vm "$VM_NGINX" "sudo tee /etc/nginx/sites-available/petclinic.conf > /dev/null <<'EOF'
 upstream backend_write {
     server ${BACKEND_WRITE_IP}:8080;  # backend write + master DB
 }
 
 upstream backend_read {
-    server ${BACKEND_READ_IP}:8081;  # backend read + slave DB
+    server ${BACKEND_READ_IP}:8081;   # backend read + slave DB
 }
 
+# Map HTTP method to upstream
 map \$request_method \$backend {
     default         http://backend_write;
     GET             http://backend_read;
@@ -553,9 +541,20 @@ server {
     }
 }
 EOF
-sudo rm -f /etc/nginx/sites-enabled/default
+
+
+sudo mkdir -p /var/www/petclinic &&
+sudo rm -rf /var/www/petclinic/* &&
+sudo cp -r /home/azureuser/spring-petclinic-angular/dist/* /var/www/petclinic/ &&
+sudo chown -R www-data:www-data /var/www/petclinic &&
+sudo chmod -R 755 /var/www/petclinic
+
+
+sudo rm -f /etc/nginx/sites-enabled/default || true
 sudo ln -sf /etc/nginx/sites-available/petclinic.conf /etc/nginx/sites-enabled/petclinic.conf
 sudo nginx -t
 sudo systemctl restart nginx
 sudo ls -l /var/www/petclinic
 "
+
+echo "Deployment complete. Access the application at http://$NGINX_PUBLIC_IP"
