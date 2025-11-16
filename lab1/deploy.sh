@@ -234,7 +234,7 @@ az_run_cmd_on_vm "$VM_BACKEND_WRITE" "sudo tee /etc/mysql/mysql.conf.d/mysqld.cn
 user = mysql
 pid-file = /var/run/mysqld/mysqld.pid
 socket = /var/run/mysqld/mysqld.sock
-port = 3306
+port = ${MYSQL_PORT_MASTER}
 datadir = /var/lib/mysql
 
 # Listen on all interfaces so the slave can connect
@@ -274,7 +274,7 @@ az_run_cmd_on_vm "$VM_BACKEND_READ" "sudo tee /etc/mysql/mysql.conf.d/mysqld.cnf
 user = mysql
 pid-file = /var/run/mysqld/mysqld.pid
 socket = /var/run/mysqld/mysqld.sock
-port = 3307
+port = ${MYSQL_PORT_SLAVE}
 datadir = /var/lib/mysql
 
 # Listen on all interfaces (so apps in private subnet can connect)
@@ -382,7 +382,7 @@ az_run_cmd_on_vm "$VM_BACKEND_READ" "sudo tee /tmp/slave.sql > /dev/null <<'EOF'
 STOP SLAVE;
 CHANGE REPLICATION SOURCE TO
     SOURCE_HOST='$BACKEND_WRITE_IP',
-    SOURCE_PORT=3306,
+    SOURCE_PORT=${MYSQL_PORT_MASTER},
     SOURCE_USER='replica',
     SOURCE_PASSWORD='replica_pass',
     SOURCE_LOG_FILE='$MASTER_LOG_FILE',
@@ -419,8 +419,8 @@ fi
 ./mvnw package -DskipTests
 nohup java -jar target/*.jar \
     --spring.profiles.active=mysql,spring-data-jpa \
-    --server.port=8080 \
-    --spring.datasource.url=jdbc:mysql://localhost:3306/petclinic \
+    --server.port=${BACKEND_PORT_WRITE} \
+    --spring.datasource.url=jdbc:mysql://localhost:${MYSQL_PORT_MASTER}/petclinic \
     --spring.datasource.username=petclinic_user \
     --spring.datasource.password=petclinic_pwd \
     --spring.datasource.driver-class-name=com.mysql.cj.jdbc.Driver \
@@ -439,8 +439,8 @@ fi
 ./mvnw package -DskipTests
 nohup java -jar target/*.jar \
     --spring.profiles.active=mysql,spring-data-jpa \
-    --server.port=8081 \
-    --spring.datasource.url=jdbc:mysql://localhost:3307/petclinic \
+    --server.port=${BACKEND_PORT_READ} \
+    --spring.datasource.url=jdbc:mysql://localhost:${MYSQL_PORT_SLAVE}/petclinic \
     --spring.datasource.username=petclinic_user \
     --spring.datasource.password=petclinic_pwd \
     --spring.datasource.driver-class-name=com.mysql.cj.jdbc.Driver \
@@ -509,11 +509,11 @@ npx ng build --configuration production
 
 az_run_cmd_on_vm "$VM_NGINX" "sudo tee /etc/nginx/sites-available/petclinic.conf > /dev/null <<'EOF'
 upstream backend_write {
-    server ${BACKEND_WRITE_IP}:8080;  # backend write + master DB
+    server ${BACKEND_WRITE_IP}:${BACKEND_PORT_WRITE};  # backend write + master DB
 }
 
 upstream backend_read {
-    server ${BACKEND_READ_IP}:8081;   # backend read + slave DB
+    server ${BACKEND_READ_IP}:${BACKEND_PORT_READ};   # backend read + slave DB
 }
 
 # Map HTTP method to upstream
