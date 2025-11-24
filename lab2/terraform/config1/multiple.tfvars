@@ -1,4 +1,3 @@
-deployment_mode = "multi"
 
 subnets = {
   public  = "10.0.1.0/24"
