@@ -1,0 +1,42 @@
+- name: Install backend dependencies
+  become: yes
+  apt:
+    name:
+      - openjdk-17-jdk
+      - git
+      - maven
+    state: present
+    update_cache: yes
+
+- name: Clone backend repo
+  become: yes
+  git:
+    repo: "{{ git_backend_repo }}"
+    dest: /opt/spring-petclinic-rest
+    version: master
+    force: yes
+
+- name: Build backend with Maven
+  become: yes
+  command: mvn -Denforcer.skip=true -DskipTests package
+  args:
+    chdir: /opt/spring-petclinic-rest
+
+- name: Stop old backend if running
+  become: yes
+  shell: "pkill -f 'spring-petclinic-rest' || exit 0"
+  ignore_errors: yes
+  changed_when: false
+
+- name: Start backend
+  become: yes
+  shell: >
+    nohup java -jar target/*.jar
+    --server.port={{ backend_port }}
+    --spring.profiles.active=mysql,spring-data-jpa
+    --spring.datasource.url=jdbc:mysql://{{ db_private_ip }}:{{ mysql_port }}/{{ db_name }}
+    --spring.datasource.username={{ db_user }}
+    --spring.datasource.password={{ db_password }}
+    >/var/log/petclinic-backend.log 2>&1 &
+  args:
+    chdir: /opt/spring-petclinic-rest

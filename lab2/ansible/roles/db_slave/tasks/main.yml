@@ -1,0 +1,57 @@
+- name: Install MySQL on slave
+  become: yes
+  apt:
+    name: mysql-server
+    state: present
+    update_cache: yes
+
+- name: Configure MySQL slave
+  become: yes
+  copy:
+    dest: /etc/mysql/mysql.conf.d/mysqld.cnf
+    content: |
+      [mysqld]
+      user = mysql
+      pid-file = /var/run/mysqld/mysqld.pid
+      socket = /var/run/mysqld/mysqld.sock
+      port = {{ mysql_port }}
+      datadir = /var/lib/mysql
+
+
+      bind-address = 0.0.0.0
+      mysqlx-bind-address = 127.0.0.1
+
+      server-id = 2
+      relay-log = /var/log/mysql/mysql-relay-bin.log
+      read_only = 1
+      log_bin = /var/log/mysql/mysql-bin.log
+      binlog_do_db = {{ db_name }}
+      binlog_format = ROW
+
+      log_error = /var/log/mysql/error.log
+
+- name: Restart MySQL slave
+  become: yes
+  service:
+    name: mysql
+    state: restarted
+    enabled: yes
+
+- name: Stop slave if exists
+  become: yes
+  shell: mysql -uroot -e "STOP SLAVE;"
+  ignore_errors: yes
+
+- name: Configure replication on slave (minimal)
+  become: yes
+  shell: |
+    mysql -uroot -e "
+      CHANGE MASTER TO
+        MASTER_HOST='{{ db_private_ip }}',
+        MASTER_USER='{{ repl_user }}',
+        MASTER_PASSWORD='{{ repl_password }}',
+        MASTER_PORT={{ mysql_port }},
+        MASTER_LOG_FILE='binlog.000001',
+        MASTER_LOG_POS=4;
+      START SLAVE;"
+

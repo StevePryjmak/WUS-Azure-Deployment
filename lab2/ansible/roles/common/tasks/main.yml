@@ -1,0 +1,16 @@
+- name: Wait for dpkg/apt locks to be released
+  shell: |
+    while fuser /var/lib/dpkg/lock-frontend /var/lib/apt/lists/lock >/dev/null 2>&1; do
+      sleep 5
+    done
+  changed_when: false
+
+- name: Update apt cache and install base deps
+  apt:
+    name:
+      - git
+      - curl
+      - unzip
+      - openjdk-17-jdk
+    state: present
+    update_cache: yes

@@ -11,6 +11,7 @@ nsg_configs = [
 
 nsg_rules = {
   public     = [{ port = 80, priority=100 }, { port = 22, priority=110 }],
+  private  = [{ port = 22, priority=110 }],
 }
 
 vm_roles = {

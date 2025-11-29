@@ -1,0 +1,98 @@
+---
+
+- name: Remove old Node.js packages
+  become: yes
+  apt:
+    name:
+      - libnode-dev
+      - nodejs
+      - nodejs-doc
+    state: absent
+    autoremove: yes
+
+- name: Add NodeSource repository for Node.js 18
+  become: yes
+  shell: curl -fsSL https://deb.nodesource.com/setup_18.x | bash -
+  changed_when: false
+
+- name: Install Node.js 18 (NodeSource, includes npm)
+  become: yes
+  apt:
+    name: nodejs
+    state: present
+    update_cache: yes
+
+- name: Clone frontend repo
+  become: yes
+  git:
+    repo: "{{ git_frontend_repo }}"
+    dest: /opt/spring-petclinic-angular
+    version: master
+    force: yes
+
+- name: Install npm deps
+  become: yes
+  command: npm install
+  args:
+    chdir: /opt/spring-petclinic-angular
+
+- name: Set API base URL to relative /petclinic/api/
+  become: yes
+  shell: |
+    sed -i "s#http://localhost:9966/petclinic/api/#/petclinic/api/#g" $(grep -RIl 'localhost:9966' src || true) || true
+    sed -i "s#apiBaseUrl:.*#apiBaseUrl: '/petclinic/api/',#" src/environments/environment.ts || true
+    sed -i "s#apiBaseUrl:.*#apiBaseUrl: '/petclinic/api/',#" src/environments/environment.prod.ts || true
+  args:
+    chdir: /opt/spring-petclinic-angular
+
+
+- name: Create Angular dev proxy config (direct to backend) for config 1/3
+  become: yes
+  copy:
+    dest: /opt/spring-petclinic-angular/proxy.conf.json
+    content: |
+      {
+        "/petclinic/api": {
+          "target": "http://{{ backend_private_ip }}:{{ backend_port }}",
+          "secure": false,
+          "changeOrigin": true,
+          "logLevel": "info"
+        }
+      }
+  when: config | int != 4
+
+
+- name: Create Angular dev proxy config (via nginx LB) for config 4
+  become: yes
+  copy:
+    dest: /opt/spring-petclinic-angular/proxy.conf.json
+    content: |
+      {
+        "/petclinic/api": {
+          "target": "http://127.0.0.1:{{ nginx_lb_port }}",
+          "secure": false,
+          "changeOrigin": true,
+          "logLevel": "info"
+        }
+      }
+  when: config | int == 4
+
+
+
+- name: Stop old frontend if running
+  become: yes
+  shell: "pkill -f 'ng serve' || exit 0"
+  ignore_errors: yes
+  changed_when: false
+
+
+- name: Start Angular dev server with proxy
+  become: yes
+  shell: >
+    npx ng serve
+    --host 0.0.0.0
+    --port {{ frontend_port }}
+    --proxy-config proxy.conf.json
+    >/var/log/petclinic-frontend.log 2>&1 &
+  args:
+    chdir: /opt/spring-petclinic-angular

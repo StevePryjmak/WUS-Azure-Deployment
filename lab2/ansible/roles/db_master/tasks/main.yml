@@ -1,0 +1,46 @@
+- name: Install MySQL server
+  become: yes
+  apt:
+    name: mysql-server
+    state: present
+    update_cache: yes
+
+- name: Ensure MySQL listens on all interfaces
+  become: yes
+  lineinfile:
+    path: /etc/mysql/mysql.conf.d/mysqld.cnf
+    regexp: '^bind-address'
+    line: 'bind-address = 0.0.0.0'
+
+- name: Restart MySQL to apply config
+  become: yes
+  service:
+    name: mysql
+    state: restarted
+    enabled: yes
+
+- name: Create petclinic database
+  become: yes
+  shell: |
+    mysql -u root -e "CREATE DATABASE IF NOT EXISTS {{ db_name }};"
+
+- name: Create petclinic user
+  become: yes
+  shell: |
+    mysql -u root -e "
+      CREATE USER IF NOT EXISTS '{{ db_user }}'@'%' IDENTIFIED BY '{{ db_password }}';
+      GRANT ALL PRIVILEGES ON {{ db_name }}.* TO '{{ db_user }}'@'%';
+      FLUSH PRIVILEGES;
+    "
+
+- name: Create replication user for slave
+  become: yes
+  shell: |
+    mysql -u root -e "
+      CREATE USER IF NOT EXISTS '{{ repl_user }}'@'%' IDENTIFIED BY '{{ repl_password }}';
+      ALTER USER '{{ repl_user }}'@'%'
+        IDENTIFIED WITH mysql_native_password BY '{{ repl_password }}';
+      GRANT REPLICATION SLAVE ON *.* TO '{{ repl_user }}'@'%';
+      FLUSH PRIVILEGES;
+    "
+

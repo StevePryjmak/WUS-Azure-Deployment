@@ -1,0 +1,29 @@
+- hosts: all
+  become: true
+  roles:
+    - common
+
+- hosts: db_master
+  become: true
+  roles:
+    - db_master
+
+- hosts: db_slave
+  become: true
+  roles:
+    - { role: db_slave, when: config | int >= 3 }
+
+- hosts: backend
+  become: true
+  roles:
+    - backend
+
+- hosts: nginx_lb
+  become: true
+  roles:
+    - { role: nginx_lb, when: config | int == 4 }
+
+- hosts: frontend
+  become: true
+  roles:
+    - frontend

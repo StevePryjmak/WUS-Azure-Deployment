@@ -1,0 +1,22 @@
+config: 1
+
+db_name: petclinic
+db_user: petuser
+db_password: petpass
+
+repl_user: repl
+repl_password: replpass
+
+mysql_port: 3306
+
+backend_port: 8080
+frontend_port: 80
+nginx_lb_port: 81
+
+git_backend_repo: "https://github.com/spring-petclinic/spring-petclinic-rest.git"
+git_frontend_repo: "https://github.com/spring-petclinic/spring-petclinic-angular.git"
+
+
+db_private_ip: "{{ hostvars['vm-db'].ansible_host }}"
+db_slave_private_ip: "{{ hostvars['vm-db-slave'].ansible_host }}"
+backend_private_ip: "{{ hostvars['vm-backend-0'].ansible_host }}"

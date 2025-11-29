@@ -30,4 +30,14 @@ vm_roles = {
     nsg = "private"
     public_ip = false
   }
+  db_master = {
+    subnet = "private"
+    nsg = "private"
+    public_ip = false
+  }
+  db_slave = {
+    subnet = "private"
+    nsg = "private"
+    public_ip = false
+  }	
 }

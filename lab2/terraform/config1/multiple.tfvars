@@ -11,6 +11,8 @@ nsg_configs = [
 
 nsg_rules = {
     web     = [{ port = 80, priority=100 }, { port = 22, priority=110 }],
+    back     = [{ port = 22, priority=110 }],
+    db     = [{ port = 22, priority=110 }],
 }
 
 vm_roles = {
@@ -22,11 +24,11 @@ vm_roles = {
   backend = {
     subnet = "public"
     nsg = "back"
-    public_ip = true
+    public_ip = false
   }
   db = {
     subnet = "public"
     nsg = "db"
-    public_ip = true
+    public_ip = false
   }
 }
