@@ -12,10 +12,12 @@ az aks create \
     --enable-addons monitoring \
     --generate-ssh-keys
 
+az aks enable-addons --addons monitoring \
+    --resource-group petclinic-rg \
+    --name wusCluster
+
 az aks get-credentials \
     --resource-group petclinic-rg \
     --name petclinic-aks
-
-az aks get-credentials --resource-group petclinic-rg --name petclinic-aks
 
 kubectl get nodes
